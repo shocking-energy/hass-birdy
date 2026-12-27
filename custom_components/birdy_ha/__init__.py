@@ -18,6 +18,7 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 
 from . import _lib_patches
 from .const import (
@@ -89,12 +90,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     master = HaMaster(hass, entry)
     try:
         await master.async_start()
-    except Exception as exc:  # pragma: no cover - logged + re-raised for HA
-        _LOGGER.error("HaMaster startup failed: %s", exc, exc_info=True)
-        raise
+    except Exception as exc:
+        # A start-up that fails must be tried again. HA retries a setup
+        # only when it raises ConfigEntryNotReady (5 s, doubling to 80 s,
+        # then every 80 s for as long as it takes); any other exception
+        # leaves the entry dead until someone restarts HA. That cost
+        # David's site 12 hours of GivEnergy readings on 25 Dec 2026: the
+        # Pi rebooted, DNS was not up yet, the token refresh failed once.
+        _LOGGER.warning("HaMaster startup failed, will retry: %s", exc)
+        _LOGGER.debug("HaMaster startup traceback", exc_info=True)
+        await _abandon_master(master)
+        raise ConfigEntryNotReady(
+            f"Birdy start-up failed, retrying: {exc}"
+        ) from exc
 
     telemetry_coordinator = BirdyCoordinator(hass, master)
-    await telemetry_coordinator.async_config_entry_first_refresh()
+    try:
+        await telemetry_coordinator.async_config_entry_first_refresh()
+    except BaseException:
+        # HA will set the entry up again with a new HaMaster. Stop this
+        # one first, or two poll loops share the single-client dongle.
+        await _abandon_master(master)
+        raise
 
     settings_coordinator = BirdySettingsCoordinator(hass, master)
     # Settings load asynchronously after entity setup so we don't block
@@ -111,6 +128,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _migrate_entity_names(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, _platforms())
     return True
+
+
+async def _abandon_master(master: HaMaster) -> None:
+    """Release everything a HaMaster holds after a failed setup.
+
+    The next attempt builds a new HaMaster, so this one must stop its
+    loops, close its cloud session and drop its dongle connection (the
+    GivEnergy dongle serves one client). Never raises: the caller is
+    already reporting the real error.
+    """
+    try:
+        await master.async_stop()
+    except Exception:  # pragma: no cover - best effort
+        _LOGGER.debug("stopping the failed HaMaster raised", exc_info=True)
+    transport = master.transport
+    if transport is not None:
+        try:
+            await transport.close()
+        except Exception:  # pragma: no cover - best effort
+            _LOGGER.debug("closing the dongle connection raised", exc_info=True)
 
 
 def _migrate_entity_names(hass: HomeAssistant, entry: ConfigEntry) -> None:
